@@ -50,6 +50,8 @@ def compute_sigmas_vectorized(dists, tol=1e-6, grid_points=48):
     """
     Vectorized replacement for per-point fsolve in find_sigma.
     Solves for sigma (per column) from sum_j exp(-max(d_j - rho, 0)/(sigma+tol)) = log2(k).
+    The solved sigma is the smooth-kNN kernel bandwidth, i.e. the local scale of a
+    data-driven Riemannian metric; see `calculate_sigma` for its interpretation.
 
     Args:
         dists (np.ndarray): shape (k, n), sorted ascending per column (nearest on row 0)
@@ -119,7 +121,18 @@ def simplex_neighbors(X, metric='euclidean', k=20, tol=1e-6):
 
 def calculate_sigma(X0, d_embed=4, tol=1e-6, channelwise=True, verbose=False, cols_per_batch=1_000_000):
     """
-    Streaming (low-RAM) version of `calculate_sigma`. Avoids constructing D with shape (k, m*ntx).
+    Compute the per-timepoint kernel bandwidth (RiCE nonlinearity score field).
+
+    For each timepoint on the delay-reconstructed manifold, solves the smooth-kNN
+    normalization sum_j exp(-max(d_j - rho, 0) / sigma) = log2(k) for sigma. This
+    bandwidth is the pointwise scale of a locally adaptive (conformal) Riemannian
+    metric under which each neighborhood is uniformly distributed (McInnes et al.,
+    UMAP, arXiv:1802.03426). Neighborhoods on a reconstructed attractor dilate
+    where the flow stretches locally, so sigma tracks the local stability of the
+    underlying dynamics.
+
+    Implementation is streaming (low-RAM): avoids constructing the full distance
+    matrix D with shape (k, m*ntx).
 
     Args:
         X0 (np.ndarray): (ntx, d) matrix of time series.
@@ -250,9 +263,9 @@ def filter_loops(M0, max_neighbors=100):
 class CausalDetection:
     """
     Find the causal relationships among sets of univariate time series.
-    The i,j th element of the causal matrix denotes the degree to which i is caused by j
-    Equivalently, it measures how much the dynamics x_i is coupled to x_j via the
-    matrix sum_j A_{ij} x_j.
+    The i,j th element of the causal matrix denotes the degree to which i causes j.
+    The effects of a perturbation to the i-th time series on all other time series 
+        corresponds out causal_matrix[i, :].
 
     Attributes:
         d_embed (int): Number of dimensions to embed the time series into
@@ -298,6 +311,7 @@ class CausalDetection:
             forecast="smap",
             prune_indirect=False,
             ensemble=True,
+            signed=False,
             significance_threshold=None,
             dilation_factor=1.5,
             sweep_d_embed=False
@@ -318,6 +332,7 @@ class CausalDetection:
         self.forecast = forecast
         self.prune_indirect = prune_indirect
         self.ensemble = ensemble
+        self.signed = signed
         self.significance_threshold = significance_threshold
         self.dilation_factor = dilation_factor
         self.sweep_d_embed = sweep_d_embed
@@ -500,7 +515,10 @@ class CausalDetection:
             a = ntx / 2.0 - 1.0
             pval = 2 * betainc(a, a, 0.5 * (1 - abs(r)))
             r2 = r * (1 - pval)
-            causal_matrix[:, i] = np.abs(A) * r2
+            if self.signed:
+                causal_matrix[:, i] = A * r2
+            else:
+                causal_matrix[:, i] = np.abs(A) * r2
 
         del all_y_pred  # release memmap (if any) so OS can reclaim space
 

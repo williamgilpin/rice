@@ -8,18 +8,23 @@ import sys
 sys.path.append(os.path.join(os.path.dirname(__file__)))
 from models import LaggedCorrelations
 
-def run_deepsem(X, num_replicates=10):
+def run_deepsem(X, num_replicates=10, max_cells=None):
     """
-    Convert a data matrix into a format that DeepSEM can process, and run the 
+    Convert a data matrix into a format that DeepSEM can process, and run the
     method on the data
 
     Args:
         X (np.ndarray): A data matrix with shape (n_genes, n_samples)
         num_replicates (int): The number of replicates to run
+        max_cells (int): If set, subsample the rows of X to at most this many
+            cells, evenly spaced along the (pseudotime-ordered) first axis.
 
     Returns:
         np.ndarray: A matrix of scores for each gene-gene pair
-    """ 
+    """
+    if max_cells is not None and X.shape[0] > max_cells:
+        idx = np.linspace(0, X.shape[0] - 1, max_cells).astype(int)
+        X = X[idx]
     Xpd = pd.DataFrame(X.T)
     gene_names = ["G" + str(i).zfill(4) for i in range(X.shape[1])]
     ## make a list of all combinations of gene pairs
@@ -27,7 +32,8 @@ def run_deepsem(X, num_replicates=10):
     # set row index to gene names
     Xpd.index = gene_names
     Xpd.columns = cell_names
-    Xpd.transpose().to_csv("dump/data2.csv")
+    bench_dir = os.path.dirname(os.path.abspath(__file__))
+    Xpd.transpose().to_csv(os.path.join(bench_dir, "dump/data2.csv"))
 
     ## Prior is top 20% of links by Spearman correlation
     local_models_path = os.path.join(os.getcwd(), 'dygene', 'benchmarks', 'models.py')
@@ -51,16 +57,16 @@ def run_deepsem(X, num_replicates=10):
     gene_pairs.insert(0, title)
     gene_pairs = np.array(gene_pairs)
     gene_pairs = gene_pairs
-    np.savetxt("dump/label2.csv", gene_pairs, fmt="%s", delimiter=",")
+    np.savetxt(os.path.join(bench_dir, "dump/label2.csv"), gene_pairs, fmt="%s", delimiter=",")
 
-    command_str = "python DeepSEM/main.py --task non_celltype_GRN --data_file dump/data2.csv"
+    command_str = sys.executable + " DeepSEM/main.py --task non_celltype_GRN --data_file dump/data2.csv"
     command_str += " --net_file dump/label2.csv --setting default --save_name dump"
     all_cmat = list()
     for _ in range(num_replicates):
         # print("Running DeepSEM")
-        subprocess.run(command_str.split(" "), capture_output=True, text=True)
-        
-        file_path = "dump/GRN_inference_result.tsv"
+        subprocess.run(command_str.split(" "), capture_output=True, text=True, cwd=bench_dir)
+
+        file_path = os.path.join(bench_dir, "dump/GRN_inference_result.tsv")
         df = pd.read_csv(file_path, sep='\t', header=None, names=['TF', 'Target', 'EdgeWeight'], skiprows=1)
         # nodes = sorted(set(df['TF']).union(set(df['Target'])))
         # node_to_index = {node: i for i, node in enumerate(nodes)}
