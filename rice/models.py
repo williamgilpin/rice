@@ -310,114 +310,101 @@ def filter_loops(M0, max_neighbors=100):
     return M
 
 
-@njit(parallel=True, cache=True)
-def _crossmap_sums(X0, Y, idx, w, lam, smap, same_xy, need_s2, beta, s1, s2, s12):
+@njit(nogil=True, cache=True)
+def _riemannian_smap_weights(E, idx, w, reg=1e-2):
     """
-    For each driver manifold j: solve S-map coefficients beta[j] (k, m) if smap=True,
-    then compute sums over time of p, p^2 (when need_s2) and p * y for predictions
-    p[t, b] = sum_q w[j, t, q] beta[j, q, b] Y[idx[j, t, q], b]. Parallel over drivers.
+    Compute per-timepoint local linear S-map hat weights c[t, q] on one delay
+    manifold E (nt, d) using Riemannian kernel weights w (nt, k).
+    """
+    nt, d = E.shape
+    k = idx.shape[1]
+    dp1 = d + 1
+    c_out = np.empty((nt, k), dtype=np.float64)
+    A = np.empty((k, dp1), dtype=np.float64)
+    G = np.empty((dp1, dp1), dtype=np.float64)
+    e0 = np.zeros(dp1, dtype=np.float64)
+    e0[0] = 1.0
+    for t in range(nt):
+        for q in range(k):
+            iq = idx[t, q]
+            A[q, 0] = 1.0
+            for j in range(d):
+                A[q, j + 1] = E[iq, j] - E[t, j]
+        for r in range(dp1):
+            for c in range(r, dp1):
+                s = 0.0
+                for q in range(k):
+                    s += w[t, q] * A[q, r] * A[q, c]
+                G[r, c] = s
+                G[c, r] = s
+        tr = 0.0
+        for j in range(1, dp1):
+            tr += G[j, j]
+        lam = reg * tr + 1e-12
+        for j in range(1, dp1):
+            G[j, j] += lam
+        G[0, 0] += 1e-12
+        u = np.linalg.solve(G, e0)
+        for q in range(k):
+            s = 0.0
+            for r in range(dp1):
+                s += A[q, r] * u[r]
+            c_out[t, q] = w[t, q] * s
+    return c_out
+
+
+@njit(parallel=True, cache=True)
+def _crossmap_sums(Y, Y_c, idx, w, need_raw, need_s2, s_py, s_py_raw, s_p, s_p2):
+    """
+    For each driver manifold j, apply weights w[j, t, q] to Y[idx[j, t, q], b]
+    and accumulate centered covariance s_py, optional uncentered inner product
+    s_py_raw, and optional first/second prediction moments s_p, s_p2.
     """
     T, m = Y.shape
     k = idx.shape[2]
     for j in prange(idx.shape[0]):
         ii, ww = idx[j], w[j]
-        if smap:
-            bj = beta[j]
-            AtA = np.zeros((k, k, m))
-            AtC = np.zeros((k, m))
-            sumA = np.zeros((k, m))
-            a_buf = np.empty((k, m))
-            for t in range(T):
-                xt = X0[t]
-                for p in range(k):
-                    xp, wp = X0[ii[t, p]], ww[t, p]
-                    for b in range(m):
-                        v = wp * xp[b]
-                        a_buf[p, b] = v
-                        sumA[p, b] += v
-                        AtC[p, b] += v * xt[b]
-                for p in range(k):
-                    for q in range(p, k):
-                        for b in range(m):
-                            AtA[p, q, b] += a_buf[p, b] * a_buf[q, b]
-            L = np.empty((k, k))
-            y_tmp = np.empty(k)
-            for b in range(m):
-                for p in range(k):
-                    for q in range(p):
-                        s = AtA[q, p, b]
-                        for r in range(q):
-                            s -= L[p, r] * L[q, r]
-                        L[p, q] = s / L[q, q]
-                    s = AtA[p, p, b] + lam
-                    for r in range(p):
-                        s -= L[p, r] * L[p, r]
-                    if s < lam:
-                        s = lam
-                    L[p, p] = np.sqrt(s)
-                for p in range(k):
-                    s = AtC[p, b]
-                    for r in range(p):
-                        s -= L[p, r] * y_tmp[r]
-                    y_tmp[p] = s / L[p, p]
-                for p in range(k - 1, -1, -1):
-                    s = y_tmp[p]
-                    for r in range(p + 1, k):
-                        s -= L[r, p] * bj[r, b]
-                    bj[p, b] = s / L[p, p]
-                if same_xy:
-                    v1 = 0.0
-                    v12 = 0.0
-                    for p in range(k):
-                        bp = bj[p, b]
-                        v1 += bp * sumA[p, b]
-                        v12 += bp * AtC[p, b]
-                    s1[j, b] = v1
-                    s12[j, b] = v12
-                    if need_s2:
-                        v2 = 0.0
-                        for p in range(k):
-                            bp = bj[p, b]
-                            v2 += bp * bp * AtA[p, p, b]
-                            for q in range(p + 1, k):
-                                v2 += 2.0 * bp * bj[q, b] * AtA[p, q, b]
-                        s2[j, b] = v2
-            if same_xy:
-                continue
         pr = np.empty(m)
-        s1[j, :] = 0.0
-        s12[j, :] = 0.0
+        s_py[j, :] = 0.0
+        if need_raw:
+            s_py_raw[j, :] = 0.0
         if need_s2:
-            s2[j, :] = 0.0
+            s_p[j, :] = 0.0
+            s_p2[j, :] = 0.0
         for t in range(T):
             pr[:] = 0.0
             for q in range(k):
                 yq, wq = Y[ii[t, q]], ww[t, q]
-                if smap:
-                    bq = beta[j, q]
-                    for b in range(m):
-                        pr[b] += wq * bq[b] * yq[b]
-                else:
-                    for b in range(m):
-                        pr[b] += wq * yq[b]
-            yt = Y[t]
-            for b in range(m):
-                s1[j, b] += pr[b]
-                s12[j, b] += pr[b] * yt[b]
-                if need_s2:
-                    s2[j, b] += pr[b] * pr[b]
+                for b in range(m):
+                    pr[b] += wq * yq[b]
+            ytc = Y_c[t]
+            if need_raw:
+                yt = Y[t]
+                for b in range(m):
+                    v = pr[b]
+                    s_py[j, b] += v * ytc[b]
+                    s_py_raw[j, b] += v * yt[b]
+            else:
+                for b in range(m):
+                    v = pr[b]
+                    s_py[j, b] += v * ytc[b]
+            if need_s2:
+                for b in range(m):
+                    v = pr[b]
+                    s_p[j, b] += v
+                    s_p2[j, b] += v * v
 
 
 @njit(parallel=True, cache=True)
-def _ensemble_prediction(Y, idx, w, C, yhat):
-    """yhat[t, b] += sum_j sum_q w[j, t, q] C[j, q_c, b] Y[idx[j, t, q], b]. Parallel over time."""
-    has_q = C.shape[1] > 1
+def _ensemble_prediction(Y, idx, w, coef, yhat):
+    """yhat[t, b] += sum_j sum_q w[j, t, q] coef[j, b] Y[idx[j, t, q], b]. Parallel over time."""
     for t in prange(Y.shape[0]):
         for j in range(idx.shape[0]):
+            cj = coef[j]
             for q in range(idx.shape[2]):
-                yq, c, wq = Y[idx[j, t, q]], C[j, q if has_q else 0], w[j, t, q]
+                yq, wq = Y[idx[j, t, q]], w[j, t, q]
                 for b in range(Y.shape[1]):
-                    yhat[t, b] += wq * c[b] * yq[b]
+                    yhat[t, b] += wq * cj[b] * yq[b]
 
 
 def _workspace(shape, dtype, limit=5e8):
@@ -436,14 +423,14 @@ class CausalDetection:
 
     Attributes:
         d_embed (int): Number of dimensions to embed the time series into
-        k (int): Number of neighbors to consider for cross-mapping
+        k (int): Number of neighbors to consider for cross-mapping. Defaults to
+            max(12, d_embed + 1)
         verbose (bool): Whether to show progress bar
-        library_sizes (np.ndarray): Array of library sizes to use for cross-mapping. If
-            None, use all library sizes
-        max_library_size (int): Maximum library size to use for cross-mapping. Defaults 
-            to None, in which case the number of library sizes equals the number of 
-            timepoints
-        min_library_size (int): Minimum library size to use for cross-mapping. Defaults to 1
+        library_sizes (np.ndarray): Array of strides to use for cross-mapping. If
+            None, fits once at full resolution (stride = min_library_size)
+        max_library_size (int): Maximum number of library sizes to sweep when
+            library_sizes is None. Defaults to None (single full-library pass)
+        min_library_size (int): Minimum stride to use for cross-mapping. Defaults to 1
         minibatch (bool): Whether to use minibatch cross-mapping. Used for large datasets. 
             Defaults to False
         minibatch_size (int): Size of minibatch to use for cross-mapping. Defaults to 1000
@@ -452,10 +439,10 @@ class CausalDetection:
             which uses fuzzy simplicial set neighbors, which take longer but are more accurate  
             than classic 'knn' for K nearest neighbors.
         forecast (str): Type of forecast to use for cross-mapping, either "sum" or "smap".
-            Defaults to "smap"
+            Defaults to "smap" (Riemannian locally-linear S-map)
         prune_indirect (bool): Whether to prune indirect relationships due to causal
             transitivity. This helps reduce false positives. Defaults to False
-        ensemble (bool): Whether to use ensemble-level cross-mapping. Defaults to False
+        ensemble (bool): Whether to use ensemble-level cross-mapping. Defaults to True
         significance_threshold (float): Threshold for significance in cross-mapping. Defaults
             to None, in which case the causal matrix is not thresholded
         dilation_factor (float): Factor by which decimate the time series, in order to
@@ -504,18 +491,16 @@ class CausalDetection:
         self.dilation_factor = dilation_factor
         self.sweep_d_embed = sweep_d_embed
         if self.k is None:
-            self.k = self.d_embed + 1
-
-        if self.forecast == "simplex" and self.neighbors == "knn":
-            warnings.warn("Simplex neighbors and S-map forecast are not compatible, falling back to sum over neighbors")
-            self.forecast = "sum"
+            self.k = max(12, self.d_embed + 1)
 
     def neighbor_table(self, E, k, tol=1e-10):
         """
         Neighbours of every point of one delay manifold E (nt, d_embed), self excluded, and their
-        weights: fuzzy simplicial set weights ("simplex") or exp(-d / d_nearest) ("knn").
+        prediction weights: simplicial ("simplex") or exp(-d / d_nearest) ("knn") kernel weights,
+        converted to local linear S-map hat weights when forecast == "smap".
         Returns (idx, wgts), each of shape (nt, k).
         """
+        E = np.ascontiguousarray(E, dtype=np.float64)
         dists, idx = cKDTree(E).query(E, k=k + 1, workers=1)
         idx, dists = _drop_self(idx, dists)
         if self.neighbors == "simplex":
@@ -524,9 +509,11 @@ class CausalDetection:
             if self.neighbors != "knn":
                 warnings.warn("Neighbor type not recognized, falling back to K nearest neighbors")
             wgts = np.exp(-dists / (dists[:, :1] + 1e-8))
+        if self.forecast == "smap":
+            wgts = _riemannian_smap_weights(E, idx, wgts)
         return idx, wgts
 
-    def compute_crossmap(self, Xe, Y, batch=64, pool=None, same_xy=False):
+    def compute_crossmap(self, Xe, Y, batch=64, pool=None):
         """
         Cross-map every target from every driver's delay manifold, streaming over drivers so the
         (drivers, targets, time) array of predictions is never stored.
@@ -536,24 +523,25 @@ class CausalDetection:
             Y (np.ndarray): A matrix of shape (nt, n_genes)
             batch (int): Number of drivers whose neighbour tables are built at once
             pool (ThreadPoolExecutor, optional): Reusable thread pool for neighbor queries
-            same_xy (bool): Set True when Y equals Xe[:, :, 0].T to avoid a second pass over time
 
         Returns:
             np.ndarray: (n_genes, n_genes) matrix, rows index the driver manifold
         """
         m, nt, _ = Xe.shape
-        X0 = np.ascontiguousarray(Xe[:, :, 0].T, dtype=np.float64)
-        Y = X0 if same_xy else np.ascontiguousarray(Y, dtype=np.float64)
-        smap = self.forecast == "smap"
-        if not smap and self.forecast != "sum":
+        Y = np.ascontiguousarray(Y, dtype=np.float64)
+        if self.forecast not in ("smap", "sum"):
             warnings.warn("Forecast type not recognized, falling back to sum over neighbors")
         k = max(1, min(nt - 1, self.k))
-        lam = 0.5 * m * 100000 if self.ensemble else 0.5 * k
-        s1, s12 = np.empty((m, m)), np.empty((m, m))
-        s2 = np.empty((1, 1)) if self.ensemble else np.empty((m, m))
-        ## the ensemble's second pass reuses every driver's neighbours and coefficients; pairwise keeps one batch
+        mu_y = Y.mean(axis=0)
+        Y_c = np.ascontiguousarray(Y - mu_y)
+        var_y = np.einsum('tb,tb->b', Y_c, Y_c)
+
+        s_py = np.empty((m, m))
+        s_py_raw = np.empty((m, m)) if self.ensemble else np.empty((1, 1))
+        s_p = np.empty((1, 1)) if self.ensemble else np.empty((m, m))
+        s_p2 = np.empty((1, 1)) if self.ensemble else np.empty((m, m))
+        ## the ensemble's second pass reuses every driver's neighbours and weights; pairwise keeps one batch
         n_keep = m if self.ensemble else min(m, batch)
-        beta = _workspace((n_keep, k, m), np.float64) if smap else np.empty((1, 1, 1))
         idx, w = _workspace((n_keep, nt, k), np.int32), _workspace((n_keep, nt, k), np.float64)
 
         own_pool = pool is None
@@ -565,21 +553,21 @@ class CausalDetection:
                 o0, o1 = (b0, b1) if self.ensemble else (0, b1 - b0)
                 for j, (ii, ww) in enumerate(pool.map(lambda i: self.neighbor_table(Xe[i], k), range(b0, b1))):
                     idx[o0 + j], w[o0 + j] = ii, ww
-                b_slice = np.asarray(beta[o0:o1]) if smap else beta
-                s2_slice = s2 if self.ensemble else s2[b0:b1]
-                _crossmap_sums(X0, Y, np.asarray(idx[o0:o1]), np.asarray(w[o0:o1]), lam,
-                               smap, same_xy, not self.ensemble, b_slice, s1[b0:b1], s2_slice, s12[b0:b1])
+                _crossmap_sums(
+                    Y, Y_c, np.asarray(idx[o0:o1]), np.asarray(w[o0:o1]),
+                    self.ensemble, not self.ensemble,
+                    s_py[b0:b1],
+                    s_py_raw[b0:b1] if self.ensemble else s_py_raw,
+                    s_p if self.ensemble else s_p[b0:b1],
+                    s_p2 if self.ensemble else s_p2[b0:b1],
+                )
         finally:
             if own_pool:
                 pool.shutdown()
 
-        mu_y = Y.mean(axis=0)
-        Y_c = Y - mu_y
-        var_y = np.einsum('tb,tb->b', Y_c, Y_c)
-        cov = s12 - s1 * mu_y  # (drivers, targets), unnormalized
         if not self.ensemble:
-            var_p = np.maximum(s2 - s1 ** 2 / nt, 0.0)
-            corr = np.clip(cov / (np.sqrt(var_p * var_y) + 1e-8), -1.0, 1.0)
+            var_p = np.maximum(s_p2 - s_p ** 2 / nt, 0.0)
+            corr = np.clip(s_py / (np.sqrt(var_p * var_y) + 1e-8), -1.0, 1.0)
             if nt <= 2:
                 pval = np.ones_like(corr)
             else:
@@ -588,25 +576,26 @@ class CausalDetection:
             if self.significance_threshold is not None:
                 causal_matrix[pval > self.significance_threshold] = 0
         else:
-            ## y_hat[t] = sum_j cov_j * (x_j[t] - mean x_j) for each target, from a second pass over the neighbours
+            cov_xy = s_py / nt
+            inner_pos = np.maximum(s_py_raw / nt, 0.0)
+            cov_w = (cov_xy if self.signed else np.maximum(cov_xy, 0.0)) * inner_pos
+            ens_coef = cov_w * inner_pos
+            np.fill_diagonal(ens_coef, 0.0)
             y_hat = np.zeros((nt, m))
-            if smap:
-                beta *= cov[:, None, :]
             for b0 in range(0, m, batch):
                 b1 = min(m, b0 + batch)
-                C = np.asarray(beta[b0:b1]) if smap else cov[b0:b1, None, :]
-                _ensemble_prediction(Y, np.asarray(idx[b0:b1]), np.asarray(w[b0:b1]), C, y_hat)
+                _ensemble_prediction(Y, np.asarray(idx[b0:b1]), np.asarray(w[b0:b1]), ens_coef[b0:b1], y_hat)
             y_hat -= y_hat.mean(axis=0)
             denom = np.sqrt(np.einsum('tb,tb->b', y_hat, y_hat) * var_y)
             sum_pred_y = np.einsum('tb,tb->b', y_hat, Y_c)
-            r = np.clip(np.where(denom > 0, sum_pred_y / np.where(denom > 0, denom, 1), 0.0), -1.0, 1.0)
+            r = np.clip(np.where(denom > 0, sum_pred_y / np.where(denom > 0, denom, 1.0), 0.0), -1.0, 1.0)
             if nt <= 2:
                 r2 = np.zeros_like(r)
             else:
                 a = nt / 2.0 - 1.0
-                r2 = r * (1 - 2 * betainc(a, a, 0.5 * (1 - np.abs(r))))
-            causal_matrix = (cov if self.signed else np.abs(cov)) * r2[None, :]
-        del idx, w, beta  # release memmaps (if any) so the OS can reclaim space
+                r2 = r * (1.0 - 2.0 * betainc(a, a, 0.5 * (1.0 - np.abs(r))))
+            causal_matrix = cov_w * r2[None, :]
+        del idx, w  # release memmaps (if any) so the OS can reclaim space
         np.fill_diagonal(causal_matrix, 0)
         return causal_matrix
 
@@ -628,7 +617,7 @@ class CausalDetection:
                 Defaults to None, in which case X is used as the target
 
         Returns:
-            np.ndarray: Stack of causal matrices
+            np.ndarray: Inferred causal adjacency matrix of shape (n_features, n_features)
 
         """
         if self.sweep_d_embed:
@@ -646,8 +635,7 @@ class CausalDetection:
                 self.d_embed, self.k = orig_d_embed, orig_k
                 self.sweep_d_embed = True
             return cmat
-        same_xy = y is None
-        if same_xy:
+        if y is None:
             y = X
 
         self.n = X.shape[0]
@@ -655,11 +643,7 @@ class CausalDetection:
 
         if self.library_sizes is None:
             if self.max_library_size is None:
-                max_factor = int(np.floor(np.log(self.n / (self.d_embed + 1)) / np.log(self.dilation_factor)))
-                min_factor = int(np.floor(np.log(self.min_library_size) / np.log(self.dilation_factor)))
-                library_sizes = np.unique((
-                    self.dilation_factor ** np.arange(min_factor, max_factor)
-                ).astype(int))[::-1]
+                library_sizes = np.array([max(1, int(self.min_library_size))])
             else:
                 library_sizes = np.unique(np.linspace(1, int(np.floor(self.n / (self.d_embed + 1))), self.max_library_size).astype(int))[::-1]
         else:
@@ -676,12 +660,12 @@ class CausalDetection:
 
         all_causmat = np.zeros((n_strides, m, m))
 
-        if self.verbose:
+        if self.verbose and n_strides > 1:
             print(f"Fitting model with {n_strides} library sizes", flush=True)
             print(library_sizes, flush=True)
         with ThreadPoolExecutor() as pool:
             for i, stride in enumerate(library_sizes):
-                if self.verbose:
+                if self.verbose and n_strides > 1:
                     progress_bar(i, n_strides)
 
                 subset_inds = np.arange(0, Xe.shape[1], stride)
@@ -689,16 +673,19 @@ class CausalDetection:
                     subset_inds = subset_inds[:self.minibatch_size]
 
                 all_causmat[i] = self.compute_crossmap(
-                    Xe[:, subset_inds], Y_full[subset_inds], pool=pool, same_xy=same_xy
+                    Xe[:, subset_inds], Y_full[subset_inds], pool=pool
                 )
 
         if self.store_intermediates:
             self.ac = all_causmat.copy()
             self.all_causmat = self.ac
 
-        rho_mono = batch_spearman(np.moveaxis(all_causmat, 0, -1), pvalue=False)
-        np.fill_diagonal(rho_mono, 0)
-        cause_matrix = all_causmat[-1] * np.abs(rho_mono)
+        if n_strides > 1:
+            rho_mono = batch_spearman(np.moveaxis(all_causmat, 0, -1), pvalue=False)
+            np.fill_diagonal(rho_mono, 0)
+            cause_matrix = all_causmat[-1] * np.abs(rho_mono)
+        else:
+            cause_matrix = all_causmat[-1]
 
         ## Prune indirect connections
         if self.prune_indirect:
