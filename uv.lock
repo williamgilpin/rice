@@ -2216,6 +2216,7 @@ source = { editable = "." }
 dependencies = [
     { name = "hnswlib" },
     { name = "huggingface-hub" },
+    { name = "numba" },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "numpy", version = "2.4.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "scikit-learn", version = "1.7.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
@@ -2250,6 +2251,7 @@ requires-dist = [
     { name = "hnswlib" },
     { name = "huggingface-hub", specifier = ">=2.2.0" },
     { name = "matplotlib", marker = "extra == 'tests'" },
+    { name = "numba" },
     { name = "numpy" },
     { name = "pandas", marker = "extra == 'benchmarks'" },
     { name = "regdiffusion", marker = "extra == 'benchmarks'" },
