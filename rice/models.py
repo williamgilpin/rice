@@ -1,17 +1,23 @@
 import numpy as np
 import warnings
-import os
 import tempfile
 
-from sklearn.neighbors import NearestNeighbors
+from scipy.spatial import cKDTree
 from scipy.special import betainc
 from sklearn.exceptions import ConvergenceWarning
 
 from .utils import embed_ts
-from .utils import batch_pearson, batch_spearman
+from .utils import batch_spearman
 from .utils import progress_bar
 
 import hnswlib
+try:
+    from numba import njit, prange
+except ImportError:
+    warnings.warn("numba is not installed, so the cross map runs in pure Python and is much slower: pip install numba")
+    njit, prange = (lambda *args, **kwargs: (lambda f: f)), range
+from scipy.stats import t as t_dist
+from concurrent.futures import ThreadPoolExecutor
 
 warnings.filterwarnings("ignore", message="The iteration is not making good progress")
 warnings.filterwarnings("ignore", message="overflow encountered")
@@ -32,71 +38,127 @@ def neighbors_hnswlib(X, metric='euclidean', k=20):
         (idx, dists): both np.ndarray with shapes (n, k+1) before postproc
     """
     n, d = X.shape
-    space = 'l2' if metric == 'euclidean' else 'cosine'
-    if space not in ('l2', 'cosine'):
+    if metric == 'euclidean':
+        space = 'l2'
+    elif metric == 'cosine':
+        space = 'cosine'
+    else:
         raise ValueError(f"Metric {metric} not supported")
 
+    X32 = np.ascontiguousarray(X, dtype=np.float32)
+    ## single-threaded, so the index (and every result) is the same across runs. Parallel over manifolds
     index = hnswlib.Index(space=space, dim=d)
     index.init_index(max_elements=n, M=12, ef_construction=200)
-    index.add_items(X.astype(np.float32, copy=False), np.arange(n))
+    index.set_num_threads(1)
+    index.add_items(X32, np.arange(n), num_threads=1)
     index.set_ef(max(50, 4 * k))  # better speed/recall tradeoff for small k
-    idx, dists = index.knn_query(X.astype(np.float32, copy=False), k+1)
+    idx, dists = index.knn_query(X32, k + 1, num_threads=1)
     if space == 'l2':  # hnswlib returns squared L2; match previous behavior
-        dists = np.sqrt(dists, out=dists)
+        dists = np.sqrt(np.maximum(dists, 0.0), out=dists)
     return idx, dists
+
+
+@njit(nogil=True, cache=True)
+def _drop_self(idx, dists):
+    """Drop self-neighbor (index == t) from each row of (nt, k+1) query results."""
+    nt, kp1 = idx.shape
+    k = kp1 - 1
+    out_idx = np.empty((nt, k), dtype=np.int32)
+    out_dists = np.empty((nt, k), dtype=np.float64)
+    for t in range(nt):
+        c = 0
+        dropped = False
+        for q in range(kp1):
+            if not dropped and idx[t, q] == t:
+                dropped = True
+                continue
+            if c < k:
+                out_idx[t, c] = idx[t, q]
+                out_dists[t, c] = dists[t, q]
+                c += 1
+    return out_idx, out_dists
+
+
+@njit(nogil=True, cache=True)
+def _solve_sigmas(dists, tol=1e-6):
+    """
+    Solve sum_j exp(-max(d_j - rho, 0) / (sigma + tol)) = log2(k) per row via
+    monotone Newton's method in u = 1 / (sigma + tol) from the Jensen lower bound.
+    dists has shape (nt, k), sorted ascending per row.
+    """
+    nt, k = dists.shape
+    sigmas = np.empty(nt, dtype=np.float64)
+    wgts = np.empty((nt, k), dtype=np.float64)
+    target = np.log2(float(k)) - 1.0
+    km1 = float(k - 1)
+    log_ratio = np.log(km1 / target) if (k > 1 and target > 0.0) else 0.0
+    u_max = 1.0 / (2.0 * tol)
+    for t in range(nt):
+        rho = dists[t, 0]
+        wgts[t, 0] = 1.0
+        if k <= 1:
+            sigmas[t] = tol
+            continue
+        sum_a = 0.0
+        for q in range(1, k):
+            a = dists[t, q] - rho
+            if a > 0.0:
+                sum_a += a
+        if sum_a == 0.0 or target <= 0.0:
+            sigmas[t] = tol
+            for q in range(1, k):
+                wgts[t, q] = 1.0
+            continue
+        u = min(log_ratio * km1 / sum_a, u_max)
+        for _ in range(16):
+            f = 0.0
+            df = 0.0
+            for q in range(1, k):
+                a = dists[t, q] - rho
+                if a > 0.0:
+                    e = np.exp(-a * u)
+                    f += e
+                    df -= a * e
+                else:
+                    f += 1.0
+            diff = f - target
+            if abs(diff) < 1e-11 or df == 0.0:
+                break
+            u_new = u - diff / df
+            if u_new > u_max:
+                u = u_max
+                break
+            if u_new <= 0.0:
+                u_new = 0.5 * u
+            if abs(u_new - u) <= 1e-12 * (1.0 + u):
+                u = u_new
+                break
+            u = u_new
+        sigma = max(1.0 / u - tol, tol)
+        sigmas[t] = sigma
+        inv_s = 1.0 / (sigma + tol)
+        for q in range(1, k):
+            a = dists[t, q] - rho
+            wgts[t, q] = np.exp(-a * inv_s) if a > 0.0 else 1.0
+    return sigmas, wgts
 
 
 def compute_sigmas_vectorized(dists, tol=1e-6, grid_points=48):
     """
-    Vectorized replacement for per-point fsolve in find_sigma.
-    Solves for sigma (per column) from sum_j exp(-max(d_j - rho, 0)/(sigma+tol)) = log2(k).
-    The solved sigma is the smooth-kNN kernel bandwidth, i.e. the local scale of a
-    data-driven Riemannian metric; see `calculate_sigma` for its interpretation.
+    Solve for smooth-kNN kernel bandwidth sigma (per column) from
+    sum_j exp(-max(d_j - rho, 0)/(sigma+tol)) = log2(k).
 
     Args:
         dists (np.ndarray): shape (k, n), sorted ascending per column (nearest on row 0)
         tol (float): numerical floor added to denominators
-        grid_points (int): number of log-spaced sigma candidates
+        grid_points (int): retained for backwards compatibility
 
     Returns:
         sigmas (np.ndarray): shape (n,)
         weights (np.ndarray): shape (k, n), equals exp(-relu(dists - rho)/ (sigma + tol))
     """
-    k, n = dists.shape
-    target = np.log2(k)  # same target as original
-    rhos = dists[0]      # (n,)
-    A = np.maximum(dists - rhos[None, :], 0.0)  # (k, n)
-
-    # Global, conservative sigma bracket (ensures monotonic coverage for all columns)
-    amax = float(A.max())
-    sigma_min = tol
-    sigma_max = (amax if amax > 0.0 else 1.0) * 64.0
-    sg = np.exp(np.linspace(np.log(sigma_min), np.log(sigma_max), grid_points))  # (g,)
-
-    # S(σ) = sum_j exp(-A_j/(σ+tol)), computed for all σ, all columns
-    # Result shape: (n, g)
-    S = np.exp(-A[..., None] / (sg[None, None, :] + tol)).sum(axis=0)
-
-    # For each column, find first σ where S >= target (monotone in σ)
-    mask = S >= target
-    # Guarantee a valid bracket by forcing at least one True (σ_max -> S ≈ k >= target)
-    first_true = mask.argmax(axis=1)                            # (n,)
-    first_true = np.where(mask.any(axis=1), first_true, grid_points - 1)
-    j_hi = np.maximum(first_true, 1)
-    j_lo = j_hi - 1
-
-    S_lo = S[np.arange(n), j_lo]
-    S_hi = S[np.arange(n), j_hi]
-    sig_lo = sg[j_lo]
-    sig_hi = sg[j_hi]
-
-    # Secant interpolation inside the bracket, clamped to stay positive
-    sigmas = sig_lo + (target - S_lo) * (sig_hi - sig_lo) / (S_hi - S_lo + 1e-12)
-    sigmas = np.maximum(sigmas, tol)
-
-    # Compute final weights with the solved sigmas
-    weights = np.exp(-A / (sigmas[None, :] + tol))
-    return sigmas, weights
+    sigmas, weights = _solve_sigmas(np.ascontiguousarray(dists.T, dtype=np.float64), tol=tol)
+    return sigmas, weights.T
 
 
 def simplex_neighbors(X, metric='euclidean', k=20, tol=1e-6):
@@ -112,11 +174,13 @@ def simplex_neighbors(X, metric='euclidean', k=20, tol=1e-6):
         idx  (np.ndarray): (k, n)
         sigmas (np.ndarray): (n,)
     """
-    idx, dists = neighbors_hnswlib(X, metric, k)
-    # drop self and transpose to (k, n) to match vectorized solver
-    dists, idx = dists[:, 1:].T, idx[:, 1:].T
-    sigmas, wgts = compute_sigmas_vectorized(dists, tol=tol)
-    return wgts, idx, sigmas
+    if metric == 'euclidean':
+        dists, idx = cKDTree(X).query(X, k=k + 1, workers=1)
+    else:
+        idx, dists = neighbors_hnswlib(X, metric, k)
+    idx, dists = _drop_self(idx, dists)
+    sigmas, wgts = _solve_sigmas(dists, tol=tol)
+    return wgts.T, idx.T, sigmas
 
 
 def calculate_sigma(X0, d_embed=4, tol=1e-6, channelwise=True, verbose=False, cols_per_batch=1_000_000):
@@ -124,15 +188,7 @@ def calculate_sigma(X0, d_embed=4, tol=1e-6, channelwise=True, verbose=False, co
     Compute the per-timepoint kernel bandwidth (RiCE nonlinearity score field).
 
     For each timepoint on the delay-reconstructed manifold, solves the smooth-kNN
-    normalization sum_j exp(-max(d_j - rho, 0) / sigma) = log2(k) for sigma. This
-    bandwidth is the pointwise scale of a locally adaptive (conformal) Riemannian
-    metric under which each neighborhood is uniformly distributed (McInnes et al.,
-    UMAP, arXiv:1802.03426). Neighborhoods on a reconstructed attractor dilate
-    where the flow stretches locally, so sigma tracks the local stability of the
-    underlying dynamics.
-
-    Implementation is streaming (low-RAM): avoids constructing the full distance
-    matrix D with shape (k, m*ntx).
+    normalization sum_j exp(-max(d_j - rho, 0) / sigma) = log2(k) for sigma.
 
     Args:
         X0 (np.ndarray): (ntx, d) matrix of time series.
@@ -140,15 +196,16 @@ def calculate_sigma(X0, d_embed=4, tol=1e-6, channelwise=True, verbose=False, co
         tol (float): Tolerance for the sigma solve.
         channelwise (bool): If True, embed each time series separately.
         verbose (bool): If True, prints progress every 10 channels.
-        cols_per_batch (int): Number of columns of D (i.e., time points across channels)
-            to solve per call to `compute_sigmas_vectorized`.
+        cols_per_batch (int): Retained for backwards compatibility.
 
     Returns:
         np.ndarray: If channelwise, shape (m, ntx + d_embed - 1) after edge padding.
                     If False, shape (1, ntx).
     """
-    X = X0.squeeze().copy()
+    X = np.squeeze(X0).copy()
     if channelwise:
+        if X.ndim == 1:
+            X = X[:, None]
         Xe = embed_ts(X, m=d_embed)  # (m, ntx, d_embed)
     else:
         Xe = X[None, ...]            # (1, ntx, d_embed)
@@ -156,25 +213,18 @@ def calculate_sigma(X0, d_embed=4, tol=1e-6, channelwise=True, verbose=False, co
     m, ntx, _ = Xe.shape
     k = min(ntx - 1, d_embed + 1)
 
-    # Output (preallocate only the final result; never build the huge concatenation)
-    all_sig = np.empty((m, ntx), dtype=np.float32)
-
-    for i, Xe_i in enumerate(Xe):
+    def _channel_sigma(i):
         if verbose and (i % 10 == 0):
             print(f"Calculating sigma for channel {i} of {m}", flush=True)
+        dists, idx = cKDTree(Xe[i]).query(Xe[i], k=k + 1, workers=1)
+        _, dists = _drop_self(idx, dists)
+        sig, _ = _solve_sigmas(dists, tol=tol)
+        return sig.astype(np.float32)
 
-        # neighbors for this channel only; drop self
-        _, dists = neighbors_hnswlib(Xe_i, metric="euclidean", k=k)
-        D_i = dists[:, 1:].T.astype(np.float32, copy=False)  # (k, ntx)
-
-        # stream over time (columns) to cap peak memory
-        for j0 in range(0, ntx, cols_per_batch):
-            j1 = min(j0 + cols_per_batch, ntx)
-            sig_block, _ = compute_sigmas_vectorized(D_i[:, j0:j1], tol=tol)
-            all_sig[i, j0:j1] = sig_block
-
-        # help GC early
-        del dists, D_i
+    all_sig = np.empty((m, ntx), dtype=np.float32)
+    with ThreadPoolExecutor() as pool:
+        for i, sig in enumerate(pool.map(_channel_sigma, range(m))):
+            all_sig[i] = sig
 
     if channelwise:
         all_sig = np.pad(all_sig, [[0, 0], [0, d_embed - 1]], mode="edge")
@@ -260,6 +310,123 @@ def filter_loops(M0, max_neighbors=100):
     return M
 
 
+@njit(parallel=True, cache=True)
+def _crossmap_sums(X0, Y, idx, w, lam, smap, same_xy, need_s2, beta, s1, s2, s12):
+    """
+    For each driver manifold j: solve S-map coefficients beta[j] (k, m) if smap=True,
+    then compute sums over time of p, p^2 (when need_s2) and p * y for predictions
+    p[t, b] = sum_q w[j, t, q] beta[j, q, b] Y[idx[j, t, q], b]. Parallel over drivers.
+    """
+    T, m = Y.shape
+    k = idx.shape[2]
+    for j in prange(idx.shape[0]):
+        ii, ww = idx[j], w[j]
+        if smap:
+            bj = beta[j]
+            AtA = np.zeros((k, k, m))
+            AtC = np.zeros((k, m))
+            sumA = np.zeros((k, m))
+            a_buf = np.empty((k, m))
+            for t in range(T):
+                xt = X0[t]
+                for p in range(k):
+                    xp, wp = X0[ii[t, p]], ww[t, p]
+                    for b in range(m):
+                        v = wp * xp[b]
+                        a_buf[p, b] = v
+                        sumA[p, b] += v
+                        AtC[p, b] += v * xt[b]
+                for p in range(k):
+                    for q in range(p, k):
+                        for b in range(m):
+                            AtA[p, q, b] += a_buf[p, b] * a_buf[q, b]
+            L = np.empty((k, k))
+            y_tmp = np.empty(k)
+            for b in range(m):
+                for p in range(k):
+                    for q in range(p):
+                        s = AtA[q, p, b]
+                        for r in range(q):
+                            s -= L[p, r] * L[q, r]
+                        L[p, q] = s / L[q, q]
+                    s = AtA[p, p, b] + lam
+                    for r in range(p):
+                        s -= L[p, r] * L[p, r]
+                    if s < lam:
+                        s = lam
+                    L[p, p] = np.sqrt(s)
+                for p in range(k):
+                    s = AtC[p, b]
+                    for r in range(p):
+                        s -= L[p, r] * y_tmp[r]
+                    y_tmp[p] = s / L[p, p]
+                for p in range(k - 1, -1, -1):
+                    s = y_tmp[p]
+                    for r in range(p + 1, k):
+                        s -= L[r, p] * bj[r, b]
+                    bj[p, b] = s / L[p, p]
+                if same_xy:
+                    v1 = 0.0
+                    v12 = 0.0
+                    for p in range(k):
+                        bp = bj[p, b]
+                        v1 += bp * sumA[p, b]
+                        v12 += bp * AtC[p, b]
+                    s1[j, b] = v1
+                    s12[j, b] = v12
+                    if need_s2:
+                        v2 = 0.0
+                        for p in range(k):
+                            bp = bj[p, b]
+                            v2 += bp * bp * AtA[p, p, b]
+                            for q in range(p + 1, k):
+                                v2 += 2.0 * bp * bj[q, b] * AtA[p, q, b]
+                        s2[j, b] = v2
+            if same_xy:
+                continue
+        pr = np.empty(m)
+        s1[j, :] = 0.0
+        s12[j, :] = 0.0
+        if need_s2:
+            s2[j, :] = 0.0
+        for t in range(T):
+            pr[:] = 0.0
+            for q in range(k):
+                yq, wq = Y[ii[t, q]], ww[t, q]
+                if smap:
+                    bq = beta[j, q]
+                    for b in range(m):
+                        pr[b] += wq * bq[b] * yq[b]
+                else:
+                    for b in range(m):
+                        pr[b] += wq * yq[b]
+            yt = Y[t]
+            for b in range(m):
+                s1[j, b] += pr[b]
+                s12[j, b] += pr[b] * yt[b]
+                if need_s2:
+                    s2[j, b] += pr[b] * pr[b]
+
+
+@njit(parallel=True, cache=True)
+def _ensemble_prediction(Y, idx, w, C, yhat):
+    """yhat[t, b] += sum_j sum_q w[j, t, q] C[j, q_c, b] Y[idx[j, t, q], b]. Parallel over time."""
+    has_q = C.shape[1] > 1
+    for t in prange(Y.shape[0]):
+        for j in range(idx.shape[0]):
+            for q in range(idx.shape[2]):
+                yq, c, wq = Y[idx[j, t, q]], C[j, q if has_q else 0], w[j, t, q]
+                for b in range(Y.shape[1]):
+                    yhat[t, b] += wq * c[b] * yq[b]
+
+
+def _workspace(shape, dtype, limit=5e8):
+    """Array of the given shape, backed by a temporary file when larger than limit bytes."""
+    if np.prod(shape) * np.dtype(dtype).itemsize < limit:
+        return np.empty(shape, dtype=dtype)
+    return np.memmap(tempfile.TemporaryFile(), dtype=dtype, mode="w+", shape=shape)
+
+
 class CausalDetection:
     """
     Find the causal relationships among sets of univariate time series.
@@ -343,185 +510,103 @@ class CausalDetection:
             warnings.warn("Simplex neighbors and S-map forecast are not compatible, falling back to sum over neighbors")
             self.forecast = "sum"
 
-    def compute_crossmap(self, Xe, Y, X=None, stride=-1, tpred=0, tol=1e-10):
+    def neighbor_table(self, E, k, tol=1e-10):
         """
-        Use cross-mapping to to predict Y from Xe
+        Neighbours of every point of one delay manifold E (nt, d_embed), self excluded, and their
+        weights: fuzzy simplicial set weights ("simplex") or exp(-d / d_nearest) ("knn").
+        Returns (idx, wgts), each of shape (nt, k).
+        """
+        dists, idx = cKDTree(E).query(E, k=k + 1, workers=1)
+        idx, dists = _drop_self(idx, dists)
+        if self.neighbors == "simplex":
+            _, wgts = _solve_sigmas(dists, tol=tol)
+        else:
+            if self.neighbors != "knn":
+                warnings.warn("Neighbor type not recognized, falling back to K nearest neighbors")
+            wgts = np.exp(-dists / (dists[:, :1] + 1e-8))
+        return idx, wgts
+
+    def compute_crossmap(self, Xe, Y, batch=64, pool=None, same_xy=False):
+        """
+        Cross-map every target from every driver's delay manifold, streaming over drivers so the
+        (drivers, targets, time) array of predictions is never stored.
 
         Args:
             Xe (np.ndarray): A matrix of shape (n_genes, nt, d_embed)
-            Y (np.ndarray): A matrix of shape (n_genes, nt, 1)
-            stride (int): Stride to use for cross-mapping. Defaults to -1, in which case
-                the entire time series is used
-            tpred (int): Timepoint to predict. Defaults to 0, in which case the last timepoint
-                is predicted
+            Y (np.ndarray): A matrix of shape (nt, n_genes)
+            batch (int): Number of drivers whose neighbour tables are built at once
+            pool (ThreadPoolExecutor, optional): Reusable thread pool for neighbor queries
+            same_xy (bool): Set True when Y equals Xe[:, :, 0].T to avoid a second pass over time
 
-        Can modify to hold out test
+        Returns:
+            np.ndarray: (n_genes, n_genes) matrix, rows index the driver manifold
         """
-        m, ntx, d_embed = Xe.shape[0], Xe.shape[1], Xe.shape[2]
-        nt = Y.shape[0]
-        if len(Y.shape) < 3:
-            Y = Y.T[..., None] # (n_genes, nt, 1)
-        else:
-            Y = Y.T
+        m, nt, _ = Xe.shape
+        X0 = np.ascontiguousarray(Xe[:, :, 0].T, dtype=np.float64)
+        Y = X0 if same_xy else np.ascontiguousarray(Y, dtype=np.float64)
+        smap = self.forecast == "smap"
+        if not smap and self.forecast != "sum":
+            warnings.warn("Forecast type not recognized, falling back to sum over neighbors")
+        k = max(1, min(nt - 1, self.k))
+        lam = 0.5 * m * 100000 if self.ensemble else 0.5 * k
+        s1, s12 = np.empty((m, m)), np.empty((m, m))
+        s2 = np.empty((1, 1)) if self.ensemble else np.empty((m, m))
+        ## the ensemble's second pass reuses every driver's neighbours and coefficients; pairwise keeps one batch
+        n_keep = m if self.ensemble else min(m, batch)
+        beta = _workspace((n_keep, k, m), np.float64) if smap else np.empty((1, 1, 1))
+        idx, w = _workspace((n_keep, nt, k), np.int32), _workspace((n_keep, nt, k), np.float64)
 
-        causal_matrix = np.zeros((m, m))
+        own_pool = pool is None
+        if own_pool:
+            pool = ThreadPoolExecutor()
+        try:
+            for b0 in range(0, m, batch):
+                b1 = min(m, b0 + batch)
+                o0, o1 = (b0, b1) if self.ensemble else (0, b1 - b0)
+                for j, (ii, ww) in enumerate(pool.map(lambda i: self.neighbor_table(Xe[i], k), range(b0, b1))):
+                    idx[o0 + j], w[o0 + j] = ii, ww
+                b_slice = np.asarray(beta[o0:o1]) if smap else beta
+                s2_slice = s2 if self.ensemble else s2[b0:b1]
+                _crossmap_sums(X0, Y, np.asarray(idx[o0:o1]), np.asarray(w[o0:o1]), lam,
+                               smap, same_xy, not self.ensemble, b_slice, s1[b0:b1], s2_slice, s12[b0:b1])
+        finally:
+            if own_pool:
+                pool.shutdown()
 
-        ## Outer index runs over causes, which we use for lookups into the downstream
-        ## causees. 
-        for i in range(m):
-            if self.neighbors == "simplex":
-                wgts, idx, sig = simplex_neighbors(Xe[i], k=min(ntx - 1, self.k), tol=tol)
+        mu_y = Y.mean(axis=0)
+        Y_c = Y - mu_y
+        var_y = np.einsum('tb,tb->b', Y_c, Y_c)
+        cov = s12 - s1 * mu_y  # (drivers, targets), unnormalized
+        if not self.ensemble:
+            var_p = np.maximum(s2 - s1 ** 2 / nt, 0.0)
+            corr = np.clip(cov / (np.sqrt(var_p * var_y) + 1e-8), -1.0, 1.0)
+            if nt <= 2:
+                pval = np.ones_like(corr)
             else:
-                if self.neighbors != "knn":
-                    warnings.warn("Neighbor type not recognized, falling back to K nearest neighbors")
-                tree = NearestNeighbors(n_neighbors=min(ntx, self.k+1), algorithm='auto', metric='euclidean')
-                tree.fit(Xe[i])
-                dists, idx  = tree.kneighbors(Xe[i])
-                dists, idx = dists[:, 1:].T, idx[:, 1:].T # Remove self distance
-                dmin = np.min(dists, axis=0) + 1e-8
-                wgts = np.exp(-dists / dmin) # (k, nt) weights of k neighbors for each point
-
-            if self.forecast == "smap":
-                Ax = (Xe[:, idx.T, :1] * wgts.T[None, ..., None]).squeeze(-1).copy()  # (B, T, k)
-                Ay = (Y[:, idx.T] * wgts.T[None, ..., None]).squeeze(-1).copy()  # (B, T, k)
-                Cx = Xe[:, :idx.shape[1], 0].copy()  # (B, T)
-                M = Ax.shape[2]
-                lambda_reg = 0.5 * M
-                I = np.eye(M)[None, :, :]
-                AtA = np.einsum('btm,btn->bmn', Ax, Ax)
-                AtC = np.einsum('btm,bt->bm', Ax, Cx)
-                B_sol = np.linalg.solve(AtA + lambda_reg * I, AtC[:, :, None]).squeeze(-1)
-                y_pred = np.einsum('btm,bm->bt', Ay, B_sol)
-                y_target = Y[:, :y_pred.shape[1], 0].copy()
-            else:
-                if self.forecast != "sum":
-                    warnings.warn("Forecast type not recognized, falling back to sum over neighbors")
-                y_pred = np.sum(Y[:, idx.T] * wgts.T[None, ..., None], axis=2).squeeze(-1)
-                y_target = Y[:, :y_pred.shape[1], 0].copy()
-
-            ## Score the prediction, weighted by the p-value
-            rho, pval = batch_pearson(y_pred, y_target, pvalue=True)
-
-            ## Set any non-significant CCM scores to zero
+                pval = 2 * t_dist.sf(np.abs(corr * np.sqrt((nt - 2) / (1 - corr ** 2 + 1e-8))), df=nt - 2)
+            causal_matrix = corr * (1 - pval)
             if self.significance_threshold is not None:
                 causal_matrix[pval > self.significance_threshold] = 0
-
-            causal_matrix[i] = rho.copy() * (1 - pval)
-
-        np.fill_diagonal(causal_matrix, 0)
-        return causal_matrix
-
-
-    def compute_crossmap_ensemble(self, Xe, Y, batch_indices=None, stride=-1, tpred=0, tol=1e-10):
-        """
-        Use cross-mapping to to predict Y from Xe
-
-        Args:
-            Xe (np.ndarray): A matrix of shape (n_genes, nt, d_embed)
-            Y (np.ndarray): A matrix of shape (n_genes, nt, 1)
-            batch_indices (np.ndarray): A list of indices to use for batched cross-mapping.
-                Defaults to None, in which case all indices are used
-            stride (int): Stride to use for cross-mapping. Defaults to -1, in which case
-                the entire time series is used
-            tpred (int): Timepoint to predict. Defaults to 0, in which case the last timepoint
-                is predicted
-        """
-        m, ntx, d_embed = Xe.shape[0], Xe.shape[1], Xe.shape[2]
-        nt = Y.shape[0]
-        if len(Y.shape) < 3:
-            Y = Y.T[..., None] # (n_genes, nt, 1)
         else:
-            Y = Y.T
-
-        ## If the prediction array would be larger than 500MB, use a memmap backed
-        ## by a temporary file.  Unlinking immediately ensures the OS reclaims disk
-        ## space when the process exits, even on crash or interrupt.
-        _tmp_fd = None
-        if 8 * m * m * ntx < 5e8:
-            all_y_pred = np.zeros((m, m, ntx))
-        else:
-            _tmp_fd, _tmp_path = tempfile.mkstemp(suffix=".npy", prefix="rice_")
-            os.close(_tmp_fd)
-            if self.verbose: print(f"Large array detected, using temporary memmap", flush=True)
-            all_y_pred = np.memmap(
-                _tmp_path, dtype=np.float64, mode="w+", shape=(m, m, ntx)
-            )
-            os.unlink(_tmp_path)  # safe on Unix: data lives until memmap is GC'd
-
-        k = min(ntx - 1, self.k)
-        causal_matrix = np.zeros((m, m))
-        I = np.eye(k)[None, :, :]
-        lambda_reg = 0.5 * m * 100000
-
-        y_target = Y[:, :ntx, 0].copy()
-        for i in range(m):
-            if self.neighbors == "simplex":
-                wgts, idx, sig = simplex_neighbors(Xe[i], k=k, tol=tol)
+            ## y_hat[t] = sum_j cov_j * (x_j[t] - mean x_j) for each target, from a second pass over the neighbours
+            y_hat = np.zeros((nt, m))
+            if smap:
+                beta *= cov[:, None, :]
+            for b0 in range(0, m, batch):
+                b1 = min(m, b0 + batch)
+                C = np.asarray(beta[b0:b1]) if smap else cov[b0:b1, None, :]
+                _ensemble_prediction(Y, np.asarray(idx[b0:b1]), np.asarray(w[b0:b1]), C, y_hat)
+            y_hat -= y_hat.mean(axis=0)
+            denom = np.sqrt(np.einsum('tb,tb->b', y_hat, y_hat) * var_y)
+            sum_pred_y = np.einsum('tb,tb->b', y_hat, Y_c)
+            r = np.clip(np.where(denom > 0, sum_pred_y / np.where(denom > 0, denom, 1), 0.0), -1.0, 1.0)
+            if nt <= 2:
+                r2 = np.zeros_like(r)
             else:
-                if self.neighbors != "knn":
-                    warnings.warn("Neighbor type not recognized, falling back to K nearest neighbors")
-                tree = NearestNeighbors(n_neighbors=k, algorithm='auto', metric='euclidean')
-                tree.fit(Xe[i])
-                dists, idx  = tree.kneighbors(Xe[i])
-                dists, idx = dists[:, 1:].T, idx[:, 1:].T # Remove self distance
-                dmin = np.min(dists, axis=0) + 1e-8
-                wgts = np.exp(-dists / dmin) # (k, nt) weights of k neighbors for each point
-
-            if self.forecast == "smap":
-                Ax = (Xe[:, idx.T, :1] * wgts.T[None, ..., None]).squeeze(-1)  # (B, T, k)
-                Ay = (Y[:, idx.T] * wgts.T[None, ..., None]).squeeze(-1)  # (B, T, k)
-                Cx = Xe[:, :idx.shape[1], 0].copy()  # (B, T)
-
-                AtA = Ax.transpose(0, 2, 1) @ Ax
-                AtC = (Ax.transpose(0, 2, 1) @ Cx[..., None]).squeeze(-1)
-                B_sol = np.linalg.solve(AtA + lambda_reg * I, AtC[:, :, None]).squeeze(-1)
-                y_pred = np.einsum('btm,bm->bt', Ay, B_sol)
-            else:
-                if self.forecast != "sum":
-                    warnings.warn("Forecast type not recognized, falling back to sum over neighbors")
-                y_pred = np.sum(Y[:, idx.T] * wgts.T[None, ..., None], axis=2).squeeze(-1)
-                y_target = Y[:, :y_pred.shape[1], 0].copy()
-
-            all_y_pred[i] = y_pred
-
-        # Score each response gene: fit covariance model across upstream predictions
-        for i in range(m):
-            # X_pred[:, t] are the cross-mapped predictions for response gene i
-            # from each upstream gene, y_vec[t] is the actual value
-            X_pred = all_y_pred[:, i, :]          # (m, ntx)
-            y_vec = y_target[i]                    # (ntx,)
-
-            mu_x = X_pred.mean(axis=1)             # (m,)
-            mu_y = y_vec.mean()                    # scalar
-
-            # A_j = cov(x_j, y) (unnormalized)
-            A = X_pred @ y_vec - ntx * mu_x * mu_y  # (m,)
-
-            # Variance of y
-            var_y = np.dot(y_vec, y_vec) - ntx * mu_y**2
-
-            # Predicted y_t = (x_t - mu_x)^T A for each timepoint
-            X_cent = X_pred - mu_x[:, None]        # (m, ntx)
-            y_hat = A @ X_cent                     # (ntx,)
-            y_cent = y_vec - mu_y                  # (ntx,)
-
-            # Pearson r between y_hat and y
-            sum_pred2 = np.dot(y_hat, y_hat)
-            sum_pred_y = np.dot(y_hat, y_cent)
-            denom = np.sqrt(sum_pred2 * var_y)
-            r = sum_pred_y / denom if denom > 0 else 0.0
-            r = np.clip(r, -1.0, 1.0)
-
-            a = ntx / 2.0 - 1.0
-            pval = 2 * betainc(a, a, 0.5 * (1 - abs(r)))
-            r2 = r * (1 - pval)
-            if self.signed:
-                causal_matrix[:, i] = A * r2
-            else:
-                causal_matrix[:, i] = np.abs(A) * r2
-
-        del all_y_pred  # release memmap (if any) so OS can reclaim space
-
+                a = nt / 2.0 - 1.0
+                r2 = r * (1 - 2 * betainc(a, a, 0.5 * (1 - np.abs(r))))
+            causal_matrix = (cov if self.signed else np.abs(cov)) * r2[None, :]
+        del idx, w, beta  # release memmaps (if any) so the OS can reclaim space
         np.fill_diagonal(causal_matrix, 0)
         return causal_matrix
 
@@ -547,65 +632,71 @@ class CausalDetection:
 
         """
         if self.sweep_d_embed:
-            self.d_embed = 2
+            orig_d_embed, orig_k = self.d_embed, self.k
             self.sweep_d_embed = False
-            cmat = self.fit(X, y)
-            self.sweep_d_embed = True 
-            for d_embed in np.arange(3, 12):
-                if self.verbose:
-                    print(f"Fitting model with d_embed: {d_embed}")
-                self.d_embed = d_embed
-                self.sweep_d_embed = False
-                cmat = np.nanmax([cmat, self.fit(X, y)], axis=0)
+            try:
+                self.d_embed = 2
+                cmat = self.fit(X, y)
+                for d_embed in range(3, 12):
+                    if self.verbose:
+                        print(f"Fitting model with d_embed: {d_embed}")
+                    self.d_embed = d_embed
+                    cmat = np.nanmax([cmat, self.fit(X, y)], axis=0)
+            finally:
+                self.d_embed, self.k = orig_d_embed, orig_k
                 self.sweep_d_embed = True
             return cmat
-        if y is None:
+        same_xy = y is None
+        if same_xy:
             y = X
-        
+
         self.n = X.shape[0]
+        self.n_genes = X.shape[1]
 
         if self.library_sizes is None:
             if self.max_library_size is None:
-                max_factor = int(np.floor(np.log(self.n  / (self.d_embed + 1))/np.log(self.dilation_factor)))
-                min_factor = int(np.floor(np.log(self.min_library_size)/np.log(self.dilation_factor)))
-                self.library_sizes = np.unique((
+                max_factor = int(np.floor(np.log(self.n / (self.d_embed + 1)) / np.log(self.dilation_factor)))
+                min_factor = int(np.floor(np.log(self.min_library_size) / np.log(self.dilation_factor)))
+                library_sizes = np.unique((
                     self.dilation_factor ** np.arange(min_factor, max_factor)
                 ).astype(int))[::-1]
             else:
-                self.library_sizes = np.unique(np.linspace(1, int(np.floor(self.n  / (self.d_embed + 1))), self.max_library_size).astype(int))[::-1]
-        ## check that library sizes increase monotonically
-        if not np.all(np.diff(self.library_sizes) <= 0):
+                library_sizes = np.unique(np.linspace(1, int(np.floor(self.n / (self.d_embed + 1))), self.max_library_size).astype(int))[::-1]
+        else:
+            library_sizes = np.asarray(self.library_sizes)
+        ## check that library sizes decrease monotonically
+        if not np.all(np.diff(library_sizes) <= 0):
             warnings.warn("Stride sizes must decrease monotonically. Sorting library sizes.")
-            self.library_sizes = np.sort(self.library_sizes)[::-1]
+            library_sizes = np.sort(library_sizes)[::-1]
 
         Xe = embed_ts(X, m=self.d_embed)
-        Y_full = y[:-(self.d_embed - 1)]
+        Y_full = y[:len(y) - self.d_embed + 1]
         m = X.shape[1]
-        n_strides = len(self.library_sizes)
+        n_strides = len(library_sizes)
 
         all_causmat = np.zeros((n_strides, m, m))
 
         if self.verbose:
             print(f"Fitting model with {n_strides} library sizes", flush=True)
-            print(self.library_sizes, flush=True)
-        for i, stride in enumerate(self.library_sizes):
+            print(library_sizes, flush=True)
+        with ThreadPoolExecutor() as pool:
+            for i, stride in enumerate(library_sizes):
+                if self.verbose:
+                    progress_bar(i, n_strides)
 
-            if self.verbose:
-                progress_bar(i, n_strides)
+                subset_inds = np.arange(0, Xe.shape[1], stride)
+                if self.minibatch and len(subset_inds) > self.minibatch_size:
+                    subset_inds = subset_inds[:self.minibatch_size]
 
-            subset_inds = np.arange(0, Xe.shape[1], stride)
-            if self.minibatch and len(subset_inds) > self.minibatch_size:
-                subset_inds = subset_inds[:self.minibatch_size]
-
-            if self.ensemble:
-                all_causmat[i] = self.compute_crossmap_ensemble(Xe[:, subset_inds], Y_full[subset_inds])
-            else:
-                all_causmat[i] = self.compute_crossmap(Xe[:, subset_inds], Y_full[subset_inds])
+                all_causmat[i] = self.compute_crossmap(
+                    Xe[:, subset_inds], Y_full[subset_inds], pool=pool, same_xy=same_xy
+                )
 
         if self.store_intermediates:
             self.ac = all_causmat.copy()
+            self.all_causmat = self.ac
 
-        rho_mono = batch_spearman(all_causmat.T, pvalue=False)
+        rho_mono = batch_spearman(np.moveaxis(all_causmat, 0, -1), pvalue=False)
         np.fill_diagonal(rho_mono, 0)
         cause_matrix = all_causmat[-1] * np.abs(rho_mono)
 
@@ -613,4 +704,9 @@ class CausalDetection:
         if self.prune_indirect:
             cause_matrix = filter_loops(cause_matrix)
 
+        self.causal_matrix = cause_matrix
         return cause_matrix
+
+    def fit_transform(self, X, y=None):
+        """Fit the model and return the inferred causal adjacency matrix."""
+        return self.fit(X, y)

@@ -78,9 +78,9 @@ class TestMetrics(unittest.TestCase):
         self.assertAlmostEqual(metrics["ROC-AUC Multiplier"], 2.0)
         self.assertAlmostEqual(metrics["AUPRC"], 1.0)
         self.assertAlmostEqual(metrics["ROC-AUC"], 1.0)
-        self.assertEqual(metrics["Early Precision"], 0)
-        self.assertAlmostEqual(metrics["Early Precision Rate"], 0.0)
-        self.assertAlmostEqual(metrics["Early Precision Ratio"], 0.0)
+        self.assertEqual(metrics["Early Precision"], 2)
+        self.assertAlmostEqual(metrics["Early Precision Rate"], 1.0)
+        self.assertAlmostEqual(metrics["Early Precision Ratio"], 2.0)
 
 if __name__ == '__main__':
     unittest.main()

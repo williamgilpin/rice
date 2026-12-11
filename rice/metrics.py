@@ -41,14 +41,14 @@ def dense_score(atrue0, apred0, score_func, nan_policy="omit", check_transpose=T
     atrue, apred = atrue0.ravel().copy(), apred0.ravel().copy()
 
     if nan_policy == "omit":
-        valid_indices = np.where(~np.isnan(atrue))[0]
+        valid_indices = np.where(~np.isnan(atrue) & ~np.isnan(apred))[0]
         atrue, apred = atrue[valid_indices], apred[valid_indices]
     elif nan_policy == "zero":
         atrue[np.isnan(atrue)] = 0
         apred[np.isnan(apred)] = 0
     else:
         warnings.warn("Invalid NaN policy. Defaulting to 'omit'.")
-        valid_indices = np.where(~np.isnan(atrue))[0]
+        valid_indices = np.where(~np.isnan(atrue) & ~np.isnan(apred))[0]
         atrue, apred = atrue[valid_indices], apred[valid_indices]
 
     atrue = (atrue > 0).astype(int) # Ensure the ground truth is binary
@@ -56,9 +56,8 @@ def dense_score(atrue0, apred0, score_func, nan_policy="omit", check_transpose=T
     score = score_func(atrue, apred)
     if check_transpose:
         score = max(
-            score, 
+            score,
             dense_score(atrue0, apred0.T, score_func, nan_policy=nan_policy, check_transpose=False),
-            dense_score(atrue0.T, apred0, score_func, nan_policy=nan_policy, check_transpose=False)
         )
     return score
 
@@ -110,13 +109,14 @@ def early_precision(y_true, y_pred, check_transpose=True, normalize=False):
     Returns:
         early_precision (float): The early precision between the two matrices
     """
-    num_true_edges = np.sum(y_true)
-    threshold = np.sort(y_pred)[-num_true_edges]
-    y_pred_thresh = y_pred > threshold
-    early_precision = int(np.sum(y_true[y_pred > threshold]))
+    num_true_edges = int(np.sum(y_true))
+    if num_true_edges == 0:
+        return 0.0 if normalize else 0
+    top_idx = np.argpartition(y_pred, -num_true_edges)[-num_true_edges:]
+    ep = int(np.sum(y_true[top_idx]))
     if normalize:
-        early_precision /= num_true_edges
-    return early_precision
+        ep /= num_true_edges
+    return ep
 
 def early_precision_score(atrue, apred, **kwargs):
     """
@@ -292,8 +292,10 @@ def compute_metrics(atrue, apred, verbose=True, significance=False, walk_downstr
     Returns:
         metrics (dict): A dictionary containing the computed metrics
     """
+    atrue = np.copy(atrue)
+    apred = np.copy(apred)
     if walk_downstream:
-        atrue = downstream_adjacency_graph(np.copy(atrue))
+        atrue = downstream_adjacency_graph(atrue)
 
     if hollow:
         np.fill_diagonal(atrue, 0)

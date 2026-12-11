@@ -29,8 +29,10 @@ def mask_topk(arr, k=1):
     Returns:
         np.ndarray: Masked array
     """
+    if k <= 0:
+        return np.zeros_like(arr)
     mask = np.zeros_like(arr).ravel()
-    idx = np.argsort(arr.ravel())[ -k:]
+    idx = np.argsort(arr.ravel())[-k:]
     mask[idx] = 1
     mask = mask.reshape(arr.shape)
     return mask
@@ -129,13 +131,15 @@ def embed_ts(X, m):
     """
     batch_shape = len(X.shape)
     if batch_shape == 1:
-        X_out = np.lib.stride_tricks.sliding_window_view(X, m, axis=0).squeeze()
-    if batch_shape == 2:
-        X_out = np.lib.stride_tricks.sliding_window_view(X, m, axis=0).squeeze()
+        X_out = np.lib.stride_tricks.sliding_window_view(X, m, axis=0)
+    elif batch_shape == 2:
+        X_out = np.lib.stride_tricks.sliding_window_view(X, m, axis=0)
         X_out = np.swapaxes(X_out, 0, 1)
-    if batch_shape == 3:
-        X_out = np.lib.stride_tricks.sliding_window_view(X, m, axis=1).squeeze()
+    elif batch_shape == 3:
+        X_out = np.lib.stride_tricks.sliding_window_view(X, m, axis=1)
         X_out = np.swapaxes(X_out, 2, 3)
+    else:
+        raise ValueError(f"Expected 1D, 2D, or 3D array, got {batch_shape}D")
     return X_out
 
 # def embed_ts(X, m, padding="constant"):
@@ -228,7 +232,7 @@ def batch_pca(X0):
     
     """
     X = X0.copy()
-    X -= np.mean(X, axis=-1, keepdims=True)
+    X -= np.mean(X, axis=1, keepdims=True)
     cov = np.einsum('ijk,ijm->ikm', X, X) / (X.shape[1] - 1)
 
     eigsys = np.linalg.eigh(cov)
@@ -386,14 +390,14 @@ def batch_pearson(x, y=None, pvalue=False, eps=1e-8):
     sum_y2 = np.einsum('...i,...i->...', y, y)
     sum_xy = np.einsum('...i,...i->...', x, y)
 
-    # covariance and variances
+    # covariance and variances (clamped to avoid negative zero from rounding)
     cov   = sum_xy - sum_x * sum_y / n
-    var_x = sum_x2  - sum_x**2  / n
-    var_y = sum_y2  - sum_y**2  / n
+    var_x = np.maximum(sum_x2 - sum_x**2 / n, 0.0)
+    var_y = np.maximum(sum_y2 - sum_y**2 / n, 0.0)
 
     # Pearson r
     denom = np.sqrt(var_x * var_y) + eps
-    corr = cov / denom
+    corr = np.clip(cov / denom, -1.0, 1.0)
 
     if pvalue:
         # Student’s t for Pearson r
@@ -433,6 +437,7 @@ def batch_pearson(x, y=None, pvalue=False, eps=1e-8):
 #         return corr, p_value
 #     return corr
 
+from scipy.stats import rankdata
 def batch_spearman(x, y=None, pvalue=False):
     """
     Calculate the Spearman correlation between two sets of time series along the
@@ -450,9 +455,10 @@ def batch_spearman(x, y=None, pvalue=False):
             between each pair of time series
     """
     if y is None:
-        y = np.arange(x.shape[-1])[None, :]
-    xrank = np.argsort(np.argsort(x, axis=-1), axis=-1).astype(np.float32)
-    yrank = np.argsort(np.argsort(y, axis=-1), axis=-1).astype(np.float32)
+        yrank = np.arange(x.shape[-1], dtype=np.float32)[None, :]
+    else:
+        yrank = rankdata(y, axis=-1).astype(np.float32)
+    xrank = rankdata(x, axis=-1).astype(np.float32)
     return batch_pearson(xrank, yrank, pvalue=pvalue)
 
 def progress_bar(i, n, n_bar=20):
@@ -546,7 +552,7 @@ def max_linear_correlation_ridge(A, B, alpha=1e-3, return_pvalue=False):
         df = n - 2
         corr_clipped = np.clip(corr, -0.9999999999, 0.9999999999)
         t_stat = corr_clipped * np.sqrt(df / (1 - corr_clipped**2))
-        pval = 2 * (1 - t.cdf(t_stat, df))
+        pval = 2 * t.sf(np.abs(t_stat), df)
         return corr, pval
     else:
         return corr

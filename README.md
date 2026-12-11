@@ -1,6 +1,6 @@
 # RiCE
 
-The Riemannian Causal Embedding (RiCE) algorithm discovers causal relationships in high-dimensional time series data.
+The Riemannian Coupled Embedding (RiCE) algorithm discovers nonlinear relationships in high-dimensional time series data.
 
 ![Overview of method](rice/data/fig_schematic.jpg)
 
@@ -14,7 +14,7 @@ The Riemannian Causal Embedding (RiCE) algorithm discovers causal relationships 
     # Load example time series dataset and ground truth connectivity matrix
     X, adj_true = ecoli100() # shapes (300 timepoints x 100 genes) and (100 genes x 100 genes)
 
-    # Run causal analysis and get predicted causal graph
+    # Run analysis and get predicted interaction graph
     model = CausalDetection()
     adj_pred = model.fit_transform(X) # shape (100 genes x 100 genes)
 
@@ -45,6 +45,7 @@ Check that everything is installed correctly
 + Scikit-learn
 + SciPy
 + [hnswlib](https://github.com/nmslib/hnswlib)
++ [numba](https://numba.pydata.org/)
 <!-- + [umap-learn](https://umap-learn.readthedocs.io/en/latest/) -->
 
 The examples and tests require additional dependencies:
